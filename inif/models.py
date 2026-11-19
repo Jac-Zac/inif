@@ -606,6 +606,7 @@ class Sample(BaseModel):
         messages: list[dict[str, str]],
         tokenizer: Any,
         sequences: list[Sequence] | None = None,
+        template_kwargs: dict[str, Any] | None = None,
     ) -> None:
         """Tag tokens with their chat-template role.
 
@@ -617,7 +618,13 @@ class Sample(BaseModel):
         """
         from inif.tagging import _tag_chat_roles
 
-        _tag_chat_roles(self, messages, tokenizer, sequences=sequences)
+        _tag_chat_roles(
+            self,
+            messages,
+            tokenizer,
+            sequences=sequences,
+            template_kwargs=template_kwargs,
+        )
 
     def tag_special_tokens(self, tokenizer: Any, tag: str = "special") -> None:
         """Tag tokens whose id appears in ``tokenizer.all_special_ids``."""

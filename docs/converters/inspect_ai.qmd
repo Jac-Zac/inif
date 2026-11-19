@@ -56,6 +56,50 @@ doc = from_eval_log(eval_log, tokenizer="meta-llama/Llama-3.1-8B")
 | `tag_generated` | `True` | Tag the model's response with `"generated"` (last assistant message). |
 | `tag_reasoning` | `True` | Annotate reasoning and tool-call renderings (`"reasoning"`, `"tool_call"`). |
 | `extract_logprobs` | `True` | Attach per-token logprobs when the eval log carries them. |
+| `per_decision` | `False` | Convert each successful model call, including nested calls, rather than the final episode transcript. |
+| `chat_template_kwargs` | `None` | Explicit template settings for decision conversion, such as `enable_thinking`. |
+
+## Decision-level conversion
+
+``` python
+doc = from_eval_file(
+    "logs/run.eval",
+    per_decision=True,
+    chat_template_kwargs={"enable_thinking": True},  # match your serving setup
+)
+```
+
+Each successful model call becomes one sample with ID
+`{sample_id}/{epoch}/{decision_index}`. Calls nested in tool events are included
+and ordered by timestamp. Failed calls are skipped, and later calls keep their
+index. With `from_eval_log`, read the log with
+`read_eval_log(path, resolve_attachments=True)` first; `from_eval_file` does this
+for you.
+
+Tokens are the call's `ModelEvent.input` followed by its response, rendered with
+the unpatched chat template, the call's tools and `reasoning_effort`, and
+`chat_template_kwargs`. You are responsible for matching the serving tokenizer,
+revision and template settings.
+
+Each sample's metadata records:
+
+- `source`: eval ID, sample ID and UUID, epoch, decision index, event UUID, and
+  the log path when using `from_eval_file`.
+- `model`, `served_model`, `generation_config`, `tool_choice`,
+  `chat_template_kwargs`: the call's settings (`chat_template_kwargs` includes
+  `tools`).
+- `prompt_tokens`: length of the prompt rendered alone with its generation
+  opening. After deduplication this is a position in expanded tokens.
+- `response_in_tokens`: whether the full render starts with exactly those prompt
+  tokens. If true, `generated` covers every token after `prompt_tokens`, and each
+  tool-call argument in the response is tagged `tool_arg.{name}` (metadata `call`
+  is the call index). If false, tokens contain only the prompt and no `generated`
+  annotation or logprobs are attached.
+- `recorded_response`: the response message, including reasoning and tool calls.
+- `usage`: the call's recorded usage counters.
+
+Episode scores and targets are copied to every decision; they score the episode,
+not the individual call.
 
 ## What gets preserved
 
@@ -68,7 +112,7 @@ doc = from_eval_log(eval_log, tokenizer="meta-llama/Llama-3.1-8B")
 | `tokens` | `tokenizer.apply_chat_template(messages, tokenize=True)`. |
 | `scores` | `inspect_sample.scores` — one `SampleScore` per scorer. |
 | `target` | `str(inspect_sample.target)` if present. |
-| `input_tokens`, `output_tokens` | `inspect_sample.usage.input_tokens` / `.output_tokens`. |
+| `input_tokens`, `output_tokens` | Recorded usage: `total_tokens - output_tokens` / `output_tokens`; input falls back to `input_tokens` when no nonzero total is available. |
 
 ### Document metadata
 
@@ -76,7 +120,7 @@ doc = from_eval_log(eval_log, tokenizer="meta-llama/Llama-3.1-8B")
 |---|---|
 | `model.name` | `eval_log.eval.model`. |
 | `model.revision` | Tokenizer's `_commit_hash` when available. |
-| `model.generation_config` | Merged from `eval_log.plan.config` and `eval_log.eval.model_generate_config` — captures every non-None `GenerateConfig` field (sampling: `max_tokens` / `temperature` / `top_p` / `top_k` / `seed` / `stop_seqs` / `frequency_penalty` / `presence_penalty` / `best_of` / `logit_bias`; reasoning: `reasoning_effort` / `reasoning_tokens` / `reasoning_summary` / `reasoning_history`; tool use: `parallel_tool_calls` / `max_tool_output`; transport: `max_connections` / `max_retries` / `timeout`; plus `extra_headers` / `extra_body` / `response_schema` / `modalities` / …). Always includes `preserve_reasoning: True` (see callout below). |
+| `model.generation_config` | Merged from `eval_log.plan.config` and `eval_log.eval.model_generate_config` — captures every non-None `GenerateConfig` field (sampling: `max_tokens` / `temperature` / `top_p` / `top_k` / `seed` / `stop_seqs` / `frequency_penalty` / `presence_penalty` / `best_of` / `logit_bias`; reasoning: `reasoning_effort` / `reasoning_tokens` / `reasoning_summary` / `reasoning_history`; tool use: `parallel_tool_calls` / `max_tool_output`; transport: `max_connections` / `max_retries` / `timeout`; plus `extra_headers` / `extra_body` / `response_schema` / `modalities` / …). Includes `preserve_reasoning: True` in episode mode and `False` in decision mode (see callout below). |
 | `source_eval.extra` | Eval-time run options: `eval_config` (sample / message / token / time / cost limits, epochs, error-handling), plus `task_args`, `solver`, `solver_args`, `model_args` when set. |
 | `source_eval` | `framework="inspect_ai"`, plus `framework_version`, `task`, `task_version`, `eval_id`, `run_id`. |
 | `total_time` | `(eval_log.stats.completed_at - started_at).total_seconds()`. |
@@ -113,7 +157,7 @@ need to reflect the final tokenization.
 `_extract_message_dicts` separates reasoning from `content` and routes it
 through the chat template's native `reasoning_content` slot (passed as
 both `reasoning` and `reasoning_content` keys for templates that pick
-either one). `render_chat_template` always passes `preserve_thinking=True`
+either one). In episode mode `render_chat_template` passes `preserve_thinking=True`
 so chat templates that strip reasoning from history (Kimi-style) preserve
 it for analysis. Templates that don't recognise the kwarg silently ignore
 it.
@@ -129,7 +173,8 @@ stream regardless of position. The transformation is recorded as
 downstream interpretability pipelines that need to replay what the model
 actually saw at turn N must reapply the original gating themselves. The
 patch is a no-op for templates that don't contain the `last_query_index`
-pattern (Kimi, GPT, Llama, Gemma, …).
+pattern (Kimi, GPT, Llama, Gemma, …). Decision-level conversion skips both
+steps and renders each call as it was sent (see above).
 :::
 
 ## Per-token logprobs
@@ -163,11 +208,12 @@ what the tokenizer supports:
    tiktoken variant) without offset support. Rebuilds per-token bytes via
    `tokenizer.byte_decoder` + `encoder`.
 3. **Per-token decode with cache** — fallback for tokenizers with neither
-   of the above. May produce U+FFFD for multi-byte characters split
-   across BPE tokens; chat-role tagging silently skips affected samples.
+   of the above. Conversion raises if these pieces do not concatenate to
+   the full tokenizer decode, including split UTF-8 characters that decode
+   incorrectly in isolation.
 
-The choice is probed once on the first sample and reused, so the cost is
-amortized across the whole conversion.
+The choice is probed once on the first converted messages and reused. In
+decision mode, the probe uses the call's messages and template settings.
 
 ## Common patterns
 

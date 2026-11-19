@@ -2,6 +2,8 @@
 
 from types import SimpleNamespace
 
+from inspect_ai.model import GenerateConfig, ModelUsage
+
 from inif.converters._tokenize import messages_to_tokens
 from inif.converters.inspect_ai import (
     _convert_scores,
@@ -350,6 +352,13 @@ def test_extract_message_dicts_propagates_tool_message_id():
     assert dicts[0]["name"] == "search"
 
 
+def test_extract_message_dicts_tool_error_as_content():
+    error = SimpleNamespace(message="bad args")
+    msg = SimpleNamespace(role="tool", content="", error=error)
+    dicts, _ = _extract_message_dicts([msg])
+    assert dicts[0]["content"] == "Error: bad args"
+
+
 def test_from_eval_log_chat_roles():
     """Full pipeline with role tagging after dedup."""
 
@@ -672,3 +681,299 @@ def test_from_eval_log_usage():
     doc = from_eval_log(log, tokenizer=_chat_tokenizer(), deduplicate=False)
     assert doc.samples[0].input_tokens == 50
     assert doc.samples[0].output_tokens == 10
+
+
+def _decision_call(text="answer", **overrides):
+    call = SimpleNamespace(
+        event="model",
+        error=None,
+        uuid="event-uuid",
+        model="gpt2",
+        input=[_make_message("user", "question")],
+        tools=[],
+        tool_choice="auto",
+        timestamp=0,
+        config=GenerateConfig(reasoning_effort="low", temperature=0.3),
+        call=SimpleNamespace(request={"tools": []}),
+        output=SimpleNamespace(
+            model="served-model",
+            message=_make_message("assistant", text),
+            usage=ModelUsage(input_tokens=10, output_tokens=2, total_tokens=12),
+            choices=None,
+        ),
+    )
+    call.__dict__.update(overrides)
+    return call
+
+
+def _decision_sample(events, epoch=1):
+    sample = _make_sample([], sample_id="s")
+    sample.events = events
+    sample.epoch = epoch
+    sample.uuid = f"sample-{epoch}"
+    return sample
+
+
+def test_from_eval_log_per_decision():
+    tok = _chat_tokenizer()
+    render = tok.apply_chat_template
+    seen = []
+
+    def apply_chat_template(messages, **kwargs):
+        seen.append(kwargs)
+        return render(messages, **kwargs)
+
+    tok.apply_chat_template = apply_chat_template
+    tools = [{"type": "function", "function": {"name": "f"}, "strict": True}]
+    call = _decision_call(call=SimpleNamespace(request={"tools": tools}))
+    doc = from_eval_log(
+        _make_eval_log(samples=[_decision_sample([call])]),
+        tokenizer=tok,
+        deduplicate=False,
+        per_decision=True,
+        chat_template_kwargs={"enable_thinking": True},
+    )
+    sample = doc.samples[0]
+    assert (
+        "".join(t.token for t in sample.tokens)
+        == "<s>[user]question[/user][assistant]answer[/assistant]"
+    )
+    generated = [a.ranges for a in sample.annotations if a.name == "generated"]
+    assert generated == [[(sample.metadata["prompt_tokens"], len(sample.tokens))]]
+    assert all(
+        k["tools"] == tools
+        and k["reasoning_effort"] == "low"
+        and k["enable_thinking"]
+        and "preserve_thinking" not in k
+        for k in seen
+    )
+    assert doc.metadata.model.generation_config["preserve_reasoning"] is False
+
+
+def test_per_decision_identity_nested_calls_and_roundtrip(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    from inif import InifDocument, read_samples
+
+    start = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    first = _decision_call(timestamp=start)
+    failed = _decision_call(error="429", timestamp=start + timedelta(seconds=1))
+    nested = _decision_call(timestamp=start + timedelta(seconds=2), uuid="nested-uuid")
+    last = _decision_call(timestamp=start + timedelta(seconds=3))
+    sample = _decision_sample(
+        [last, SimpleNamespace(event="tool", events=[nested]), failed, first]
+    )
+    doc = from_eval_log(
+        _make_eval_log(samples=[sample, _decision_sample([first], epoch=2)]),
+        tokenizer=_chat_tokenizer(),
+        per_decision=True,
+        min_sequence_length=2,
+        chat_template_kwargs={"enable_thinking": False},
+    )
+    assert [s.id for s in doc.samples] == ["s/1/0", "s/1/2", "s/1/3", "s/2/0"]
+    metadata = doc.samples[1].metadata
+    assert metadata["source"] == {
+        "eval_id": "eval_abc",
+        "sample_id": "s",
+        "sample_uuid": "sample-1",
+        "epoch": 1,
+        "decision_index": 2,
+        "event_uuid": "nested-uuid",
+    }
+    assert metadata["generation_config"] == {
+        "reasoning_effort": "low",
+        "temperature": 0.3,
+    }
+    assert metadata["model"] == "gpt2"
+    assert metadata["served_model"] == "served-model"
+    assert metadata["tool_choice"] == "auto"
+    assert metadata["chat_template_kwargs"]["enable_thinking"] is False
+    assert metadata["response_in_tokens"] is True
+    assert doc.sequences
+    for suffix in (".inif.json", ".inif"):
+        path = tmp_path / f"decisions{suffix}"
+        doc.save(path)
+        restored = InifDocument.load(path)
+        assert restored.to_dict() == doc.to_dict()
+        selected = read_samples(path, "s/1/2")[0]
+        assert selected.metadata == metadata
+        expanded = restored.samples[1].get_expanded_tokens(restored.sequences)
+        prompt = _chat_tokenizer().apply_chat_template(
+            [{"role": "user", "content": "question"}],
+            tokenize=True,
+            add_generation_prompt=True,
+            return_dict=False,
+        )
+        assert [token.id for token in expanded[: metadata["prompt_tokens"]]] == prompt
+
+
+def test_per_decision_keeps_prompt_when_response_rewrites_prefix(tmp_path):
+    from inif import InifDocument
+
+    tok = _chat_tokenizer()
+
+    def apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=False, **kwargs
+    ):
+        text = "<s>" + "".join(
+            f"[{message['role']}]{message['content']}[/{message['role']}]"
+            for message in messages
+        )
+        if add_generation_prompt:
+            text += "[assistant][thought][/thought]"
+        return [ord(char) for char in text] if tokenize else text
+
+    tok.apply_chat_template = apply_chat_template
+    call = _decision_call()
+    doc = from_eval_log(
+        _make_eval_log(samples=[_decision_sample([call])]),
+        tokenizer=tok,
+        per_decision=True,
+        deduplicate=False,
+    )
+    sample = doc.samples[0]
+    prompt_ids = tok.apply_chat_template(
+        [{"role": "user", "content": "question"}],
+        tokenize=True,
+        add_generation_prompt=True,
+    )
+    assert [token.id for token in sample.tokens] == prompt_ids
+    assert sample.metadata["prompt_tokens"] == len(prompt_ids)
+    assert sample.metadata["response_in_tokens"] is False
+    assert sample.metadata["recorded_response"] == {
+        "role": "assistant",
+        "content": "answer",
+    }
+    assert not any(annotation.name == "generated" for annotation in sample.annotations)
+    assert [text.name for text in sample.texts] == ["user_0"]
+    path = tmp_path / "prompt.inif"
+    doc.save(path)
+    restored = InifDocument.load(path).samples[0]
+    assert restored.metadata == sample.metadata
+    assert [token.id for token in restored.tokens] == prompt_ids
+
+
+def test_usage_counts_cached_tokens_once_in_both_modes():
+    for usage in (
+        # OpenAI: cached tokens are a subset of input_tokens.
+        ModelUsage(
+            input_tokens=10, input_tokens_cache_read=4, output_tokens=2, total_tokens=12
+        ),
+        # Anthropic: cache reads and writes are additional input tokens.
+        ModelUsage(
+            input_tokens=3,
+            input_tokens_cache_read=4,
+            input_tokens_cache_write=3,
+            output_tokens=2,
+            total_tokens=12,
+        ),
+    ):
+        call = _decision_call()
+        call.output.usage = usage
+        sample = _decision_sample([call])
+        sample.usage = usage
+        for per_decision in (False, True):
+            doc = from_eval_log(
+                _make_eval_log(samples=[sample]),
+                tokenizer=_chat_tokenizer(),
+                per_decision=per_decision,
+                deduplicate=False,
+            )
+            assert doc.samples[0].input_tokens == 10
+            assert doc.samples[0].output_tokens == 2
+
+
+def test_per_decision_requires_input():
+    import pytest
+
+    with pytest.raises(ValueError, match="recorded input messages"):
+        from_eval_log(
+            _make_eval_log(samples=[_decision_sample([_decision_call(input=[])])]),
+            tokenizer=_chat_tokenizer(),
+            per_decision=True,
+        )
+
+
+def test_from_eval_file_resolves_decisions_and_retains_path(monkeypatch):
+    from inif.converters.inspect_ai import from_eval_file
+
+    requests = []
+
+    def read_eval_log(path, **kwargs):
+        requests.append((path, kwargs))
+        return _make_eval_log(samples=[_decision_sample([_decision_call()])])
+
+    monkeypatch.setattr("inspect_ai.log.read_eval_log", read_eval_log)
+    doc = from_eval_file("source.eval", tokenizer=_chat_tokenizer(), per_decision=True)
+    assert requests == [("source.eval", {"resolve_attachments": True})]
+    assert doc.samples[0].metadata["source"]["log"] == "source.eval"
+    assert doc.metadata.sources == ["source.eval"]
+
+
+def test_tag_tool_call_arguments():
+    import json
+
+    from inif.converters._tokenize import tag_tool_call_arguments
+    from inif.models import Sample
+
+    class ArgTokenizer:
+        def apply_chat_template(self, messages, tokenize=True, **kwargs):
+            formatted = "".join(
+                f"[{m['role']}]{m['content']}"
+                + "".join(
+                    f"<{tc['function']['name']} "
+                    + ",".join(
+                        f"{k}={json.dumps(v)}"
+                        for k, v in tc["function"]["arguments"].items()
+                    )
+                    + ">"
+                    for tc in m.get("tool_calls") or []
+                )
+                for m in messages
+            )
+            return [ord(c) for c in formatted] if tokenize else formatted
+
+        def decode(self, ids, skip_special_tokens=False):
+            return "".join(chr(i) for i in ids)
+
+    call = {
+        "function": {"name": "act", "arguments": {"name": "scan", "target": [1, 0]}}
+    }
+    messages = [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+    ]
+    tok = ArgTokenizer()
+    _, tokens = messages_to_tokens(messages, tok, use_offset_mapping=False)
+    sample = Sample(id="s", tokens=tokens)
+    tag_tool_call_arguments(sample, messages, tok)
+    text = {
+        a.name: "".join(t.token for t in sample.tokens[a.ranges[0][0] : a.ranges[0][1]])
+        for a in sample.annotations
+    }
+    assert text == {"tool_arg.name": "scan", "tool_arg.target": "[1, 0]"}
+
+
+def test_per_decision_decode_probe_uses_call_settings():
+    tok = _chat_tokenizer()
+    render = tok.apply_chat_template
+    tools = [{"type": "function", "function": {"name": "f"}}]
+
+    def apply_chat_template(messages, **kwargs):
+        assert kwargs.get("tools") == tools
+        assert kwargs.get("enable_thinking") is False
+        assert "preserve_thinking" not in kwargs
+        assert all(message["content"] != "episode-only" for message in messages)
+        return render(messages, **kwargs)
+
+    tok.apply_chat_template = apply_chat_template
+    call = _decision_call(call=SimpleNamespace(request={"tools": tools}))
+    sample = _decision_sample([call])
+    sample.messages = [_make_message("user", "episode-only")]
+    doc = from_eval_log(
+        _make_eval_log(samples=[sample]),
+        tokenizer=tok,
+        per_decision=True,
+        chat_template_kwargs={"enable_thinking": False},
+    )
+    assert doc.samples[0].metadata["response_in_tokens"] is True

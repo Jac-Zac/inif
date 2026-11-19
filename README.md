@@ -182,6 +182,9 @@ make typecheck        # ty check
 make schema           # regenerate JSON schema
 ```
 
+Tests run offline by default. To also download a real Hugging Face dataset for
+the converter smoke test, run `INIF_HF_INTEGRATION=1 make test`.
+
 ## License
 
 MIT

@@ -4,6 +4,7 @@ import re
 from collections.abc import Callable
 
 from inif.models import Sample, Sequence, TokenOrSeqRef
+from inif.sequences import _remap_sample_positions
 
 CompiledRegexTag = tuple[re.Pattern[str], str]
 PredicateTag = tuple[Callable[[TokenOrSeqRef], bool], str]
@@ -16,12 +17,7 @@ def sample_has_sequence_refs(sample: Sample) -> bool:
 def compile_regex_tags(
     regex_tags: list[tuple[str | re.Pattern[str], str]],
 ) -> list[CompiledRegexTag]:
-    """Compile regex tag specs into the representation used by token passes.
-
-    This deliberately small boundary is where a future Rust backend can slot in:
-    callers provide token strings plus compiled/tag specs, and the backend returns
-    match decisions without knowing about Pydantic models.
-    """
+    """Compile regex patterns once before applying them to tokens."""
     return [
         (re.compile(pattern) if isinstance(pattern, str) else pattern, tag)
         for pattern, tag in regex_tags
@@ -47,71 +43,18 @@ def _predicate_matches(
     return [tag for predicate, tag in predicate_tags if predicate(token)]
 
 
-def _remap_annotations(sample: Sample, old_to_new: list[tuple[int, int]]) -> None:
-    for annotation in sample.annotations:
-        ranges: list[tuple[int, int]] = []
-        for start, end in annotation.ranges:
-            ranges.append((old_to_new[start][0], old_to_new[end - 1][1]))
-        annotation.ranges = ranges
-
-
 def apply_regex_tags(
     sample: Sample,
     regex_tags: list[CompiledRegexTag],
     sequences: list[Sequence] | None = None,
 ) -> None:
     """Apply regex tags, materializing sequence refs only when needed."""
-    if not regex_tags:
-        return
-    positions_by_tag: dict[str, list[int]] = {tag: [] for _, tag in regex_tags}
-    if not sequences or not sample_has_sequence_refs(sample):
-        for pos, token in enumerate(sample.tokens):
-            for tag in _regex_matches(token, regex_tags):
-                positions_by_tag[tag].append(pos)
-        for tag, positions in positions_by_tag.items():
-            sample.annotate_positions(tag, positions)
-        return
-
-    seq_map = {seq.id: seq for seq in sequences}
-    new_tokens: list[TokenOrSeqRef] = []
-    old_to_new: list[tuple[int, int]] = []
-    for token in sample.tokens:
-        new_start = len(new_tokens)
-        if not token.is_sequence_ref:
-            pos = len(new_tokens)
-            for tag in _regex_matches(token, regex_tags):
-                positions_by_tag[tag].append(pos)
-            new_tokens.append(token)
-            old_to_new.append((new_start, len(new_tokens)))
-            continue
-
-        assert token.token in seq_map, f"Sequence '{token.token}' not found"
-        seq = seq_map[token.token]
-        should_materialize = any(
-            seq_token.token is not None
-            and any(pattern.search(seq_token.token) for pattern, _ in regex_tags)
-            for seq_token in seq.tokens
-        )
-        if not should_materialize:
-            pos = len(new_tokens)
-            for tag in _regex_matches(token, regex_tags):
-                positions_by_tag[tag].append(pos)
-            new_tokens.append(token)
-            old_to_new.append((new_start, len(new_tokens)))
-            continue
-
-        for seq_token in seq.tokens:
-            pos = len(new_tokens)
-            real_token = TokenOrSeqRef(id=seq_token.id, token=seq_token.token)
-            for tag in _regex_matches(real_token, regex_tags):
-                positions_by_tag[tag].append(pos)
-            new_tokens.append(real_token)
-        old_to_new.append((new_start, len(new_tokens)))
-
-    _remap_annotations(sample, old_to_new)
-    sample.tokens = new_tokens
-    for tag, positions in positions_by_tag.items():
-        sample.annotate_positions(tag, positions)
+    _apply_tags(
+        sample,
+        [tag for _, tag in regex_tags],
+        lambda token: _regex_matches(token, regex_tags),
+        sequences,
+    )
 
 
 def apply_predicate_tags(
@@ -120,12 +63,26 @@ def apply_predicate_tags(
     sequences: list[Sequence] | None = None,
 ) -> None:
     """Apply predicate tags, materializing sequence refs only when needed."""
-    if not predicate_tags:
+    _apply_tags(
+        sample,
+        [tag for _, tag in predicate_tags],
+        lambda token: _predicate_matches(token, predicate_tags),
+        sequences,
+    )
+
+
+def _apply_tags(
+    sample: Sample,
+    tag_names: list[str],
+    matches: Callable[[TokenOrSeqRef], list[str]],
+    sequences: list[Sequence] | None,
+) -> None:
+    if not tag_names:
         return
-    positions_by_tag: dict[str, list[int]] = {tag: [] for _, tag in predicate_tags}
+    positions_by_tag: dict[str, list[int]] = {tag: [] for tag in tag_names}
     if not sequences or not sample_has_sequence_refs(sample):
         for pos, token in enumerate(sample.tokens):
-            for tag in _predicate_matches(token, predicate_tags):
+            for tag in matches(token):
                 positions_by_tag[tag].append(pos)
         for tag, positions in positions_by_tag.items():
             sample.annotate_positions(tag, positions)
@@ -136,37 +93,24 @@ def apply_predicate_tags(
     old_to_new: list[tuple[int, int]] = []
     for token in sample.tokens:
         new_start = len(new_tokens)
-        if not token.is_sequence_ref:
-            pos = len(new_tokens)
-            for tag in _predicate_matches(token, predicate_tags):
-                positions_by_tag[tag].append(pos)
-            new_tokens.append(token)
-            old_to_new.append((new_start, len(new_tokens)))
-            continue
-
-        assert token.token in seq_map, f"Sequence '{token.token}' not found"
-        seq = seq_map[token.token]
-        should_materialize = any(
-            any(predicate(seq_token) for predicate, _ in predicate_tags)
-            for seq_token in seq.tokens
-        )
-        if not should_materialize:
-            pos = len(new_tokens)
-            for tag in _predicate_matches(token, predicate_tags):
-                positions_by_tag[tag].append(pos)
-            new_tokens.append(token)
-            old_to_new.append((new_start, len(new_tokens)))
-            continue
-
-        for seq_token in seq.tokens:
-            pos = len(new_tokens)
-            real_token = TokenOrSeqRef(id=seq_token.id, token=seq_token.token)
-            for tag in _predicate_matches(real_token, predicate_tags):
-                positions_by_tag[tag].append(pos)
+        if token.is_sequence_ref:
+            assert token.token in seq_map, f"Sequence '{token.token}' not found"
+            seq = seq_map[token.token]
+            materialize = any(matches(seq_token) for seq_token in seq.tokens)
+            tokens = (
+                [TokenOrSeqRef(id=t.id, token=t.token) for t in seq.tokens]
+                if materialize
+                else [token]
+            )
+        else:
+            tokens = [token]
+        for real_token in tokens:
+            for tag in matches(real_token):
+                positions_by_tag[tag].append(len(new_tokens))
             new_tokens.append(real_token)
         old_to_new.append((new_start, len(new_tokens)))
 
-    _remap_annotations(sample, old_to_new)
+    _remap_sample_positions(sample, old_to_new)
     sample.tokens = new_tokens
     for tag, positions in positions_by_tag.items():
         sample.annotate_positions(tag, positions)

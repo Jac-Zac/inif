@@ -146,6 +146,7 @@ def _tag_chat_roles(
     messages: list[dict[str, str]],
     tokenizer: Any,
     sequences: list[Sequence] | None = None,
+    template_kwargs: dict[str, Any] | None = None,
 ) -> None:
     """Implementation backing :meth:`Sample.tag_chat_roles`.
 
@@ -163,7 +164,9 @@ def _tag_chat_roles(
 
     from inif.converters._tokenize import render_chat_template
 
-    formatted = render_chat_template(tokenizer, messages)
+    formatted = render_chat_template(
+        tokenizer, messages, template_kwargs=template_kwargs
+    )
     decoded = [t.token or "" for t in expanded]
 
     offsets: list[tuple[int, int]] = []

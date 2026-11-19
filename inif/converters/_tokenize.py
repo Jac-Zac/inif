@@ -7,9 +7,11 @@ dicts and a HuggingFace tokenizer.
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import warnings
+from bisect import bisect_left
 from typing import Any, Callable
 
 from inif.converters._decode import (
@@ -45,6 +47,7 @@ def render_chat_template(
     messages: list[dict[str, Any]],
     *,
     tokenize: bool = False,
+    template_kwargs: dict[str, Any] | None = None,
 ) -> Any:
     """Render the chat template with kwargs that maximally preserve information.
 
@@ -64,17 +67,21 @@ def render_chat_template(
     the original gating; the ``preserve_reasoning`` flag persisted under
     ``Metadata.model.generation_config`` records that this transformation
     was performed.
+
+    ``template_kwargs`` uses the unpatched template with explicit settings
+    (e.g. ``tools``, ``enable_thinking``, ``add_generation_prompt``).
     """
-    chat_template = _patch_template_preserve_reasoning(
-        getattr(tokenizer, "chat_template", None)
-    )
+    if template_kwargs is None:
+        template_kwargs = {
+            "preserve_thinking": True,
+            "chat_template": _patch_template_preserve_reasoning(
+                getattr(tokenizer, "chat_template", None)
+            ),
+        }
     return tokenizer.apply_chat_template(
         messages,
         tokenize=tokenize,
-        add_generation_prompt=False,
-        return_dict=False,
-        preserve_thinking=True,
-        chat_template=chat_template,
+        **{"add_generation_prompt": False, "return_dict": False, **template_kwargs},
     )
 
 
@@ -232,14 +239,12 @@ def compute_message_token_ranges(
     if "".join(decoded) != formatted:
         return [None] * n_msgs
 
-    # Token start / end char offsets.
+    # Character offsets are ordered, so boundaries can use binary search.
     token_starts: list[int] = []
-    token_ends: list[int] = []
     pos = 0
     for s in decoded:
         token_starts.append(pos)
         pos += len(s)
-        token_ends.append(pos)
 
     boundaries: list[int] = [0]
 
@@ -260,11 +265,7 @@ def compute_message_token_ranges(
         # whose char start sits at or after the terminator's end. That
         # token is the start of the next message.
         for ce in term_ends[: n_msgs - 1]:
-            k = next(
-                (j for j in range(n_tokens) if token_starts[j] >= ce),
-                n_tokens,
-            )
-            boundaries.append(k)
+            boundaries.append(bisect_left(token_starts, ce))
         # If the template emitted fewer terminators than messages-1 (rare —
         # the last assistant turn sometimes lacks one when
         # ``add_generation_prompt`` is on), fall through and let the
@@ -284,7 +285,6 @@ def compute_message_token_ranges(
         search_from = 0
         for msg in messages:
             m_start: int | None = None
-            m_end = search_from
             for field in ("reasoning_content", "reasoning", "content"):
                 text = msg.get(field) or ""
                 if not isinstance(text, str) or not text:
@@ -301,8 +301,6 @@ def compute_message_token_ranges(
                 end = idx + match_len
                 if m_start is None or idx < m_start:
                     m_start = idx
-                if end > m_end:
-                    m_end = end
                 search_from = end
             content_starts.append(m_start)
 
@@ -311,11 +309,7 @@ def compute_message_token_ranges(
             if cs is None:
                 boundaries.append(boundaries[-1])
                 continue
-            k = next(
-                (j for j in range(n_tokens) if token_starts[j] >= cs),
-                n_tokens,
-            )
-            boundaries.append(k)
+            boundaries.append(bisect_left(token_starts, cs))
 
     while len(boundaries) < n_msgs:
         boundaries.append(boundaries[-1])
@@ -328,6 +322,7 @@ def _field_char_spans(
     msg_dicts: list[dict[str, Any]],
     tokenizer: Any,
     formatted: str,
+    template_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, dict[int, tuple[int, int]]]:
     """For each field in :data:`_FIELD_ANNOTATIONS`, return a
     ``msg_idx → (char_start, char_end)`` map covering its rendered span in
@@ -351,7 +346,9 @@ def _field_char_spans(
             _strip_field(m, field_name) if m.get(field_name) else m for m in msg_dicts
         ]
         try:
-            formatted_batched = render_chat_template(tokenizer, batched_variant)
+            formatted_batched = render_chat_template(
+                tokenizer, batched_variant, template_kwargs=template_kwargs
+            )
         except (TypeError, KeyError, ValueError):
             continue
         chunks = _multi_diff_chunks(formatted, formatted_batched)
@@ -363,7 +360,9 @@ def _field_char_spans(
                 variant = list(msg_dicts)
                 variant[msg_idx] = _strip_field(msg, field_name)
                 try:
-                    formatted_one = render_chat_template(tokenizer, variant)
+                    formatted_one = render_chat_template(
+                        tokenizer, variant, template_kwargs=template_kwargs
+                    )
                 except (TypeError, KeyError, ValueError):
                     spans_by_msg.append(None)
                     continue
@@ -421,6 +420,7 @@ def _populate_text_offsets(
     messages: list[dict[str, Any]],
     tokens: list[TokenOrSeqRef],
     tokenizer: Any,
+    template_kwargs: dict[str, Any] | None = None,
 ) -> None:
     """Set ``start`` / ``end`` on each :class:`Text` (and its children) from
     the message-token partition, when one can be computed."""
@@ -429,7 +429,9 @@ def _populate_text_offsets(
     if not tokens or not hasattr(tokenizer, "apply_chat_template"):
         return
     try:
-        formatted = render_chat_template(tokenizer, messages, tokenize=False)
+        formatted = render_chat_template(
+            tokenizer, messages, template_kwargs=template_kwargs
+        )
     except (TypeError, KeyError, ValueError):
         return
     if not isinstance(formatted, str):
@@ -463,7 +465,7 @@ def _populate_text_offsets(
             n_tokens,
         )
 
-    field_spans = _field_char_spans(messages, tokenizer, formatted)
+    field_spans = _field_char_spans(messages, tokenizer, formatted, template_kwargs)
     for msg_idx, text in enumerate(texts):
         if not text.children:
             continue
@@ -478,6 +480,7 @@ def _populate_text_offsets(
 def offset_mapping_decode(
     messages: list[dict[str, str]],
     tokenizer: Any,
+    template_kwargs: dict[str, Any] | None = None,
 ) -> tuple[list[int], list[str]] | None:
     """Decode via ``return_offsets_mapping`` if the tokenizer supports it.
 
@@ -494,8 +497,12 @@ def offset_mapping_decode(
     if not hasattr(tokenizer, "apply_chat_template"):
         return None
     try:
-        ids_from_template = render_chat_template(tokenizer, messages, tokenize=True)
-        formatted = render_chat_template(tokenizer, messages, tokenize=False)
+        ids_from_template = render_chat_template(
+            tokenizer, messages, tokenize=True, template_kwargs=template_kwargs
+        )
+        formatted = render_chat_template(
+            tokenizer, messages, template_kwargs=template_kwargs
+        )
     except (TypeError, KeyError, ValueError):
         return None
 
@@ -511,6 +518,7 @@ def messages_to_tokens(
     decode_cache: dict[int, str] | None = None,
     byte_decoder: "ByteSliceDecoder | None" = None,
     use_offset_mapping: bool = True,
+    template_kwargs: dict[str, Any] | None = None,
 ) -> tuple[list[Text], list[TokenOrSeqRef]]:
     """Convert message dicts to role-named :class:`Text` segments and Tokens.
 
@@ -554,15 +562,19 @@ def messages_to_tokens(
 
     if hasattr(tokenizer, "apply_chat_template"):
         if use_offset_mapping:
-            result = offset_mapping_decode(messages, tokenizer)
+            result = offset_mapping_decode(messages, tokenizer, template_kwargs)
             if result is not None:
                 ids, pieces = result
                 for tid, piece in zip(ids, pieces):
                     tokens.append(TokenOrSeqRef(id=tid, token=piece))
-                _populate_text_offsets(texts, messages, tokens, tokenizer)
+                _populate_text_offsets(
+                    texts, messages, tokens, tokenizer, template_kwargs
+                )
                 return texts, tokens
 
-        token_ids = render_chat_template(tokenizer, messages, tokenize=True)
+        token_ids = render_chat_template(
+            tokenizer, messages, tokenize=True, template_kwargs=template_kwargs
+        )
         try:
             pieces = decode_token_ids(
                 list(token_ids),
@@ -600,7 +612,7 @@ def messages_to_tokens(
                 texts[i].end = end_idx
 
     if hasattr(tokenizer, "apply_chat_template"):
-        _populate_text_offsets(texts, messages, tokens, tokenizer)
+        _populate_text_offsets(texts, messages, tokens, tokenizer, template_kwargs)
 
     return texts, tokens
 
@@ -611,6 +623,7 @@ def find_message_token_range(
     tokenizer: Any,
     role: str = "assistant",
     which: str = "last",
+    template_kwargs: dict[str, Any] | None = None,
 ) -> tuple[int, int] | None:
     """Locate the [start, end) token indices covering a message's content.
 
@@ -634,7 +647,9 @@ def find_message_token_range(
     if content is None:
         return None
 
-    formatted = render_chat_template(tokenizer, msg_dicts)
+    formatted = render_chat_template(
+        tokenizer, msg_dicts, template_kwargs=template_kwargs
+    )
     decoded = [t.token or "" for t in tokens]
     if "".join(decoded) != formatted:
         return None
@@ -695,6 +710,45 @@ def tag_char_span(
     return True
 
 
+def tag_tool_call_arguments(
+    sample: Sample,
+    msg_dicts: list[dict[str, Any]],
+    tokenizer: Any,
+    template_kwargs: dict[str, Any] | None = None,
+) -> None:
+    """Tag each argument value of the last message's tool calls as
+    ``tool_arg.{name}`` (metadata ``call`` is the call's index).
+
+    The value's chars are the diff against a render with that value replaced
+    by a placeholder, so the template decides how it is rendered. Expects
+    native (not deduplicated) tokens.
+    """
+    formatted = render_chat_template(
+        tokenizer, msg_dicts, template_kwargs=template_kwargs
+    )
+    decoded, offsets = _expanded_token_offsets(sample, None)
+    if "".join(decoded) != formatted:
+        return
+    *history, last = msg_dicts
+    for i, call in enumerate(last.get("tool_calls") or []):
+        for name in call["function"]["arguments"]:
+            variant = copy.deepcopy(last)
+            variant["tool_calls"][i]["function"]["arguments"][name] = "\u00a7"
+            span = _diff_span(
+                formatted,
+                render_chat_template(
+                    tokenizer, [*history, variant], template_kwargs=template_kwargs
+                ),
+            )
+            if span is None:
+                continue
+            start, end = span
+            positions = [j for j, (s, e) in enumerate(offsets) if s < end and e > start]
+            sample.annotate_positions(
+                f"tool_arg.{name}", positions, metadata={"call": i}
+            )
+
+
 # ---------------------------------------------------------------------------
 # Reasoning-block tagging
 # ---------------------------------------------------------------------------
@@ -714,39 +768,6 @@ def _expanded_token_offsets(
         offsets.append((pos, pos + len(s)))
         pos += len(s)
     return decoded, offsets
-
-
-def _expanded_to_native_positions(
-    sample: Sample,
-    sequences: list[Sequence] | None,
-    expanded_positions: set[int],
-) -> list[int]:
-    """Map a set of expanded-token positions back to ``sample.tokens`` indices.
-
-    A sequence-ref token in ``sample.tokens`` corresponds to multiple expanded
-    tokens; the ref is included in the result whenever ANY of its expanded
-    children fall inside ``expanded_positions``. (We accept the imprecision —
-    the alternative would be to materialize every reasoning-touched ref, which
-    defeats the point of dedup.)
-    """
-    if not expanded_positions:
-        return []
-    if not sequences:
-        return sorted(p for p in expanded_positions if 0 <= p < len(sample.tokens))
-    seq_map = {s.id: s for s in sequences}
-    out: list[int] = []
-    exp_idx = 0
-    for native_idx, tok in enumerate(sample.tokens):
-        if tok.is_sequence_ref:
-            n = seq_map[tok.token].n_tokens
-            if any(p in expanded_positions for p in range(exp_idx, exp_idx + n)):
-                out.append(native_idx)
-            exp_idx += n
-        else:
-            if exp_idx in expanded_positions:
-                out.append(native_idx)
-            exp_idx += 1
-    return out
 
 
 def _materialize_inconsistent_refs(
@@ -909,6 +930,7 @@ def tag_template_field_renderings(
     msg_dicts: list[dict[str, Any]],
     tokenizer: Any,
     sequences: list[Sequence] | None = None,
+    template_kwargs: dict[str, Any] | None = None,
 ) -> int:
     """Annotate the rendered chars of each per-message structured field.
 
@@ -948,7 +970,9 @@ def tag_template_field_renderings(
         return 0
 
     try:
-        formatted = render_chat_template(tokenizer, msg_dicts)
+        formatted = render_chat_template(
+            tokenizer, msg_dicts, template_kwargs=template_kwargs
+        )
     except (TypeError, KeyError, ValueError):
         return 0
 
@@ -975,7 +999,9 @@ def tag_template_field_renderings(
             _strip_field(m, field_name) if m.get(field_name) else m for m in msg_dicts
         ]
         try:
-            formatted_batched = render_chat_template(tokenizer, batched_variant)
+            formatted_batched = render_chat_template(
+                tokenizer, batched_variant, template_kwargs=template_kwargs
+            )
         except (TypeError, KeyError, ValueError):
             continue
 
@@ -991,7 +1017,9 @@ def tag_template_field_renderings(
                 variant = list(msg_dicts)
                 variant[msg_idx] = _strip_field(msg, field_name)
                 try:
-                    formatted_one = render_chat_template(tokenizer, variant)
+                    formatted_one = render_chat_template(
+                        tokenizer, variant, template_kwargs=template_kwargs
+                    )
                 except (TypeError, KeyError, ValueError):
                     spans_by_msg.append(None)
                     continue

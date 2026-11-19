@@ -612,16 +612,16 @@ def test_build_helpers_are_pure_dict_operations():
 
 
 # ---------------------------------------------------------------------------
-# Optional HF integration smoke test (skipped in CI)
+# Optional HF integration smoke test
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.skipif(
-    os.getenv("CI", "").lower() in ("1", "true"),
-    reason="HF dataset download — opt-in integration test",
+    os.getenv("INIF_HF_INTEGRATION", "").lower() not in ("1", "true"),
+    reason="Set INIF_HF_INTEGRATION=1 to download the HF dataset",
 )
 def test_from_hf_dataset_smoke():
-    """End-to-end smoke test against a small real config. Skipped in CI."""
+    """End-to-end smoke test against a small real config, explicitly opted in."""
     pytest.importorskip("datasets")
     from inif.converters.evaleval import from_hf_dataset
 

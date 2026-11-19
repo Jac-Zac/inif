@@ -1,9 +1,12 @@
+import pytest
+
 from inif.models import (
     InifDocument,
     Metadata,
     ModelInfo,
     Sample,
     Sequence,
+    Text,
     TokenOrSeqRef,
 )
 from inif.tagging import TextTagMode
@@ -438,3 +441,38 @@ def test_tag_chat_roles_doc_basic():
     for sample in doc.samples:
         assert sample.annotation_positions("user")
         assert sample.annotation_positions("template")
+
+
+@pytest.mark.parametrize("tagger", ["regex", "predicate"])
+def test_tag_materialization_preserves_text_offsets(tagger):
+    seq = Sequence(
+        id="seq",
+        n_tokens=2,
+        tokens=[TokenOrSeqRef(id=1, token="a"), TokenOrSeqRef(id=2, token="b")],
+    )
+    sample = Sample(
+        id="s",
+        tokens=[TokenOrSeqRef(token="seq"), TokenOrSeqRef(id=3, token="c")],
+        texts=[
+            Text(
+                name="user_0",
+                value="ab",
+                start=0,
+                end=1,
+                children=[Text(name="content", value="ab", start=0, end=1)],
+            ),
+            Text(name="assistant_0", value="c", start=1, end=2),
+        ],
+        annotations=[{"name": "existing", "ranges": [(1, 2)]}],
+    )
+    if tagger == "regex":
+        sample.tag_by_regexes([("a", "match")], sequences=[seq])
+    else:
+        sample.tag_by_predicates(
+            [(lambda token: token.id == 1, "match")], sequences=[seq]
+        )
+    assert [(text.start, text.end) for text in sample.texts] == [(0, 2), (2, 3)]
+    child = sample.texts[0].children[0]
+    assert (child.start, child.end) == (0, 2)
+    assert sample.annotation_positions("existing") == [2]
+    assert sample.annotation_positions("match") == [0]

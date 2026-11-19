@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import importlib.metadata
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterator
 
 from inif.converters._decode import (
     ByteSliceDecoder,
@@ -12,8 +12,10 @@ from inif.converters._tokenize import (
     find_message_token_range,
     messages_to_tokens,
     offset_mapping_decode,
+    render_chat_template,
     resolve_tokenizer,
     tag_template_field_renderings,
+    tag_tool_call_arguments,
 )
 from inif.models import (
     InifDocument,
@@ -72,7 +74,9 @@ _GENERATION_CONFIG_FIELDS: tuple[str, ...] = (
 )
 
 
-def _extract_model_info(eval_log: Any, tokenizer: Any = None) -> ModelInfo:
+def _extract_model_info(
+    eval_log: Any, tokenizer: Any = None, preserve_reasoning: bool = True
+) -> ModelInfo:
     model_name = eval_log.eval.model
     gen_config: dict[str, Any] = {}
 
@@ -98,8 +102,9 @@ def _extract_model_info(eval_log: Any, tokenizer: Any = None) -> ModelInfo:
     # gating so historical reasoning blocks are preserved in the rendered
     # tokens. Downstream consumers (e.g. interpretability conversions that
     # need to replay what the model actually saw at turn N) must reapply
-    # the original gating themselves.
-    gen_config["preserve_reasoning"] = True
+    # the original gating themselves. Per-decision samples render as served,
+    # so they record ``False``.
+    gen_config["preserve_reasoning"] = preserve_reasoning
 
     revision = None
     if tokenizer is not None:
@@ -243,6 +248,11 @@ def _extract_message_dicts(
             text = str(msg.content)
             reasoning = None
 
+        # Providers send a failed tool call's error as the tool message content.
+        error = getattr(msg, "error", None)
+        if error is not None:
+            text = f"Error: {error.message}"
+
         d: dict[str, Any] = {"role": msg.role, "content": text}
         if reasoning is not None:
             # Both spellings — different chat templates pick different ones
@@ -303,6 +313,88 @@ def _extract_logprobs(inspect_sample: Any) -> list[float | None] | None:
     return [getattr(item, "logprob", None) for item in content]
 
 
+def _model_events(events: list[Any]) -> list[Any]:
+    """Include calls inside tool transcripts and order them by timestamp."""
+    calls = []
+    for event in events:
+        if event.event == "model":
+            calls.append(event)
+        elif event.event == "tool":
+            calls.extend(_model_events(event.events))
+    return sorted(calls, key=lambda event: event.timestamp)
+
+
+def _iter_units(
+    eval_log: Any, per_decision: bool, chat_template_kwargs: dict[str, Any]
+) -> Iterator[tuple[Any, str, Any, Any, Any, dict[str, Any] | None, dict[str, Any]]]:
+    """Yield ``(inspect_sample, id, messages, usage, output_source,
+    template_kwargs, metadata)`` per INIF sample: one per episode, or with
+    ``per_decision`` one per model call, whose messages are the input exactly
+    as the model saw it (``event.input`` already applies
+    ``reasoning_history``) followed by its response. Failed calls are skipped.
+    """
+    for i, inspect_sample in enumerate(eval_log.samples):
+        sample_id_raw = getattr(inspect_sample, "id", i)
+        if sample_id_raw is None:
+            sample_id_raw = i
+        sample_id = str(sample_id_raw)
+
+        if not per_decision:
+            messages = getattr(inspect_sample, "messages", None)
+            usage = getattr(inspect_sample, "usage", None)
+            yield inspect_sample, sample_id, messages, usage, inspect_sample, None, {}
+            continue
+
+        epoch = inspect_sample.epoch
+        for t, event in enumerate(_model_events(inspect_sample.events)):
+            if event.error:
+                continue
+            if not event.input:
+                raise ValueError(
+                    "Per-decision conversion needs recorded input messages"
+                )
+            # Tools as sent when the request was logged: it keeps fields that
+            # ``ToolInfo`` drops (e.g. ``strict``) and that templates render.
+            if event.call is not None:
+                tools = event.call.request.get("tools", [])
+            else:
+                tools = [
+                    {"type": "function", "function": tool.model_dump(exclude_none=True)}
+                    for tool in event.tools
+                ]
+            template_kwargs: dict[str, Any] = {"tools": tools}
+            # OpenAI-compatible servers (vLLM) hand this to the chat template.
+            if event.config.reasoning_effort:
+                template_kwargs["reasoning_effort"] = event.config.reasoning_effort
+            template_kwargs.update(chat_template_kwargs)
+            unit_metadata = {
+                "source": {
+                    "eval_id": eval_log.eval.eval_id,
+                    "sample_id": sample_id,
+                    "sample_uuid": inspect_sample.uuid,
+                    "epoch": epoch,
+                    "decision_index": t,
+                    "event_uuid": event.uuid,
+                },
+                "model": event.model,
+                "served_model": event.output.model,
+                "generation_config": event.config.model_dump(
+                    mode="json", exclude_none=True
+                ),
+                "tool_choice": event.tool_choice,
+                "chat_template_kwargs": template_kwargs,
+            }
+            yield (
+                inspect_sample,
+                f"{sample_id}/{epoch}/{t}",
+                [*event.input, event.output.message],
+                event.output.usage,
+                event,
+                template_kwargs,
+                unit_metadata,
+            )
+
+
 def _annotate_response_tokens(
     sample: Sample,
     msg_dicts: list[dict[str, str]],
@@ -310,8 +402,15 @@ def _annotate_response_tokens(
     inspect_sample: Any,
     tag_generated: bool,
     extract_logprobs: bool,
+    template_kwargs: dict[str, Any] | None = None,
+    response_start: int | None = None,
 ) -> None:
     """Annotate the model's response tokens and attach per-token logprobs.
+
+    ``response_start`` marks the response as every token from there on (the
+    per-decision prompt boundary) instead of locating the last assistant's
+    content, which is empty for tool-call-only responses. Its tool-call
+    arguments are then tagged too (:func:`tag_tool_call_arguments`).
 
     Both behaviors require a HF tokenizer with ``apply_chat_template`` and a
     successful round-trip from tokens back to the formatted string. When that
@@ -322,15 +421,25 @@ def _annotate_response_tokens(
     if tokenizer is None or not msg_dicts:
         return
 
-    rng = find_message_token_range(
-        sample.tokens, msg_dicts, tokenizer, role="assistant", which="last"
-    )
+    if response_start is not None:
+        rng = (response_start, len(sample.tokens))
+    else:
+        rng = find_message_token_range(
+            sample.tokens,
+            msg_dicts,
+            tokenizer,
+            role="assistant",
+            which="last",
+            template_kwargs=template_kwargs,
+        )
     if rng is None:
         return
     start, end = rng
 
     if tag_generated:
         sample.annotate("generated", [(start, end)], metadata={"source": "converter"})
+        if response_start is not None:
+            tag_tool_call_arguments(sample, msg_dicts, tokenizer, template_kwargs)
 
     if extract_logprobs:
         logprobs = _extract_logprobs(inspect_sample)
@@ -350,6 +459,8 @@ def from_eval_log(
     tag_generated: bool = True,
     tag_reasoning: bool = True,
     extract_logprobs: bool = True,
+    per_decision: bool = False,
+    chat_template_kwargs: dict[str, Any] | None = None,
 ) -> InifDocument:
     """Convert an Inspect AI EvalLog to an InifDocument.
 
@@ -391,13 +502,28 @@ def from_eval_log(
         extract_logprobs: Whether to attach per-token logprobs from the eval
             output to the response tokens (best-effort: requires the tokenizer
             and the eval-source tokenization to agree on token count).
+        per_decision: Emit one sample per successful model call, including
+            calls nested in tool transcripts (id
+            ``"{sample}/{epoch}/{decision}"``), instead of one per episode.
+            Tokens are the call's input and response rendered as served (its
+            tools and ``reasoning_effort`` passed to the chat template, no
+            reasoning preservation). If the response render changes the
+            prompt tokens, only the prompt is kept. Needs resolved attachments
+            (:func:`from_eval_file` does this).
+        chat_template_kwargs: Extra chat-template kwargs for ``per_decision``
+            that the log doesn't record, e.g. ``{"enable_thinking": True}``
+            when the server enabled thinking by default.
     """
+    if per_decision and not include_messages:
+        raise ValueError("Per-decision conversion requires include_messages=True")
     source_model_id = (
         getattr(eval_log.eval, "model", None) if eval_log.eval is not None else None
     )
     tokenizer = resolve_tokenizer(tokenizer, source_model_id)
 
-    model_info = _extract_model_info(eval_log, tokenizer)
+    model_info = _extract_model_info(
+        eval_log, tokenizer, preserve_reasoning=not per_decision
+    )
     source_eval = _extract_source_eval(eval_log)
 
     # Extract timing
@@ -413,37 +539,27 @@ def from_eval_log(
             total_time = (completed - started).total_seconds()
 
     samples: list[Sample] = []
-    inspect_samples: list[Any] = []
     all_msg_dicts: list[list[dict[str, str]]] = []
+    all_template_kwargs: list[dict[str, Any] | None] = []
     # Decide per-archive how to decode tokens into per-token strings so the
     # concat always matches the tokenizer's full-sequence decode. The order
     # of preference is (1) offset_mapping, (2) byte-slice, (3) per-token
-    # decode with cache — see ``_messages_to_tokens`` docstring. We only
+    # decode with cache — see ``messages_to_tokens`` docstring. We only
     # probe each candidate once and reuse the decision across samples.
     byte_decoder: ByteSliceDecoder | None = None
     decode_cache: dict[int, str] | None = None
     use_offset_mapping = False
+    decode_strategy_ready = False
     if eval_log.samples:
-        first_msgs: list[dict[str, str]] = []
-        probe_sample = next(
-            (s for s in eval_log.samples if getattr(s, "messages", None)),
-            None,
-        )
-        if probe_sample is not None:
-            first_msgs, _ = _extract_message_dicts(probe_sample.messages)
-        if first_msgs and offset_mapping_decode(first_msgs, tokenizer) is not None:
-            use_offset_mapping = True
-        elif has_byte_level_decoder(tokenizer):
-            byte_decoder = ByteSliceDecoder(tokenizer)
-        else:
-            decode_cache = {}
-    if eval_log.samples:
-        for i, inspect_sample in enumerate(eval_log.samples):
-            sample_id_raw = getattr(inspect_sample, "id", i)
-            if sample_id_raw is None:
-                sample_id_raw = i
-            sample_id = str(sample_id_raw)
-
+        for (
+            inspect_sample,
+            sample_id,
+            messages,
+            usage,
+            output_source,
+            template_kwargs,
+            unit_metadata,
+        ) in _iter_units(eval_log, per_decision, chat_template_kwargs or {}):
             texts: list[Text] = []
             sample_tokens: list[TokenOrSeqRef] = []
             target = None
@@ -456,27 +572,74 @@ def from_eval_log(
                 )
 
             msg_dicts: list[dict[str, str]] = []
-            if include_messages and hasattr(inspect_sample, "messages"):
-                msg_dicts, _reasoning = _extract_message_dicts(inspect_sample.messages)
+            if include_messages and messages is not None:
+                msg_dicts, _reasoning = _extract_message_dicts(messages)
+                if msg_dicts and not decode_strategy_ready:
+                    if (
+                        offset_mapping_decode(msg_dicts, tokenizer, template_kwargs)
+                        is not None
+                    ):
+                        use_offset_mapping = True
+                    elif has_byte_level_decoder(tokenizer):
+                        byte_decoder = ByteSliceDecoder(tokenizer)
+                    else:
+                        decode_cache = {}
+                    decode_strategy_ready = True
                 texts, sample_tokens = messages_to_tokens(
                     msg_dicts,
                     tokenizer,
                     decode_cache=decode_cache,
                     byte_decoder=byte_decoder,
                     use_offset_mapping=use_offset_mapping,
+                    template_kwargs=template_kwargs,
                 )
+                if per_decision:
+                    unit_metadata["recorded_response"] = msg_dicts[-1]
+                    prompt_messages = msg_dicts[:-1]
+                    prompt_kwargs = {
+                        **(template_kwargs or {}),
+                        "add_generation_prompt": True,
+                    }
+                    prompt_ids = list(
+                        render_chat_template(
+                            tokenizer,
+                            prompt_messages,
+                            tokenize=True,
+                            template_kwargs=prompt_kwargs,
+                        )
+                    )
+                    prefix_matches = [
+                        token.id for token in sample_tokens[: len(prompt_ids)]
+                    ] == prompt_ids
+                    unit_metadata["prompt_tokens"] = len(prompt_ids)
+                    unit_metadata["response_in_tokens"] = prefix_matches
+                    if not prefix_matches:
+                        texts, sample_tokens = messages_to_tokens(
+                            prompt_messages,
+                            tokenizer,
+                            decode_cache=decode_cache,
+                            byte_decoder=byte_decoder,
+                            use_offset_mapping=use_offset_mapping,
+                            template_kwargs=prompt_kwargs,
+                        )
+                        msg_dicts, template_kwargs = prompt_messages, prompt_kwargs
             all_msg_dicts.append(msg_dicts)
-            inspect_samples.append(inspect_sample)
+            all_template_kwargs.append(template_kwargs)
 
             scores = _convert_scores(inspect_sample)
 
-            # Extract usage stats
+            # Providers disagree on whether input_tokens includes cache usage.
+            # Inspect's total_tokens includes it exactly once in either case.
             input_toks = None
             output_toks = None
-            if hasattr(inspect_sample, "usage") and inspect_sample.usage:
-                usage = inspect_sample.usage
-                input_toks = getattr(usage, "input_tokens", None)
-                output_toks = getattr(usage, "output_tokens", None)
+            if usage:
+                output_toks = usage.output_tokens
+                total_toks = getattr(usage, "total_tokens", None)
+                input_toks = (
+                    total_toks - output_toks if total_toks else usage.input_tokens
+                )
+                if per_decision:
+                    unit_metadata["usage"] = usage.model_dump(exclude_none=True)
 
             sample = Sample(
                 id=sample_id,
@@ -486,17 +649,21 @@ def from_eval_log(
                 target=target,
                 input_tokens=input_toks,
                 output_tokens=output_toks,
+                metadata=unit_metadata,
             )
 
             # Annotate response tokens BEFORE dedup so generated ranges and
             # logprobs prevent response-specific runs from collapsing.
+            response_in_tokens = unit_metadata.get("response_in_tokens", True)
             _annotate_response_tokens(
                 sample,
                 msg_dicts,
                 tokenizer,
-                inspect_sample,
-                tag_generated=tag_generated,
-                extract_logprobs=extract_logprobs,
+                output_source,
+                tag_generated=tag_generated and response_in_tokens,
+                extract_logprobs=extract_logprobs and response_in_tokens,
+                template_kwargs=template_kwargs,
+                response_start=unit_metadata.get("prompt_tokens"),
             )
 
             samples.append(sample)
@@ -517,14 +684,16 @@ def from_eval_log(
     if deduplicate:
         doc = doc.deduplicate_sequences(min_length=min_sequence_length)
 
+    sequences = doc.sequences or None
+    units = list(zip(doc.samples, all_msg_dicts, all_template_kwargs))
     if tag_chat_roles:
-        doc.tag_chat_roles(all_msg_dicts, tokenizer)
+        for sample, msg_dicts, template_kwargs in units:
+            sample.tag_chat_roles(msg_dicts, tokenizer, sequences, template_kwargs)
 
     if tag_reasoning:
-        sequences = doc.sequences or None
-        for sample, msg_dicts in zip(doc.samples, all_msg_dicts):
+        for sample, msg_dicts, template_kwargs in units:
             tag_template_field_renderings(
-                sample, msg_dicts, tokenizer, sequences=sequences
+                sample, msg_dicts, tokenizer, sequences, template_kwargs
             )
 
     return doc
@@ -534,9 +703,13 @@ def from_eval_file(path: str, **kwargs: Any) -> InifDocument:
     """Load an Inspect AI eval log file and convert to InifDocument."""
     from inspect_ai.log import read_eval_log
 
-    eval_log = read_eval_log(path)
+    per_decision = kwargs.get("per_decision", False)
+    eval_log = read_eval_log(path, resolve_attachments=per_decision)
     doc = from_eval_log(eval_log, **kwargs)
     doc.metadata.sources.append(str(path))
+    if per_decision:
+        for sample in doc.samples:
+            sample.metadata["source"]["log"] = str(path)
     return doc
 
 
